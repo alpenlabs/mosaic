@@ -29,8 +29,11 @@ env:
 permissions:
   contents: read
 
+# One publish at a time, whatever ref was dispatched: two refs pointing at the
+# same commit resolve to the same tag, and the write-once check below is
+# check-then-push.
 concurrency:
-  group: docker-publish-ecr-${{ inputs.ref || github.ref }}
+  group: docker-publish-ecr
   cancel-in-progress: false
 
 jobs:
@@ -243,6 +246,46 @@ jobs:
             trivy-results/mosaic.sarif
             trivy-results/mosaic.sbom.json
             trivy-results/mosaic.md
+
+      # ECR Public has no tag immutability, and a rebuild is not byte-identical,
+      # so re-pushing would silently move a tag that deployments pin. Short-SHA
+      # tags are therefore write-once; dev-/manual-/test- tags may be
+      # overwritten. The lookup uses the anonymous registry API, so it needs no
+      # AWS permissions and runs before any credentials are assumed.
+      - name: Refuse to overwrite a published short-SHA tag
+        run: |
+          set -euo pipefail
+          if [[ "${IMAGE_TAG}" =~ ^(dev|manual|test)- ]]; then
+            echo "${IMAGE_TAG} is a non-production tag; overwriting is allowed"
+            exit 0
+          fi
+          repo="${PUBLIC_ECR_NAMESPACE}/${PUBLIC_ECR_REPOSITORY}"
+          token="$(curl -fsS --retry 3 \
+            "https://${PUBLIC_ECR_REGISTRY}/token/?scope=repository:${repo}:pull" \
+            | jq -r '.token // empty')"
+          if [[ -z "${token}" ]]; then
+            echo "::error::could not get an anonymous pull token for ${repo}"
+            exit 1
+          fi
+          headers="$(mktemp)"
+          status="$(curl -sS --retry 3 -o /dev/null -D "${headers}" -w '%{http_code}' --head \
+            -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://${PUBLIC_ECR_REGISTRY}/v2/${repo}/manifests/${IMAGE_TAG}")"
+          case "${status}" in
+            404)
+              echo "${IMAGE_REF} is not published yet"
+              ;;
+            200)
+              existing="$(awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }' "${headers}" | tr -d '\r')"
+              echo "::error::${IMAGE_REF} is already published (${existing:-unknown digest}); dispatch with a dev-, manual- or test- image_tag to publish a rebuild"
+              exit 1
+              ;;
+            *)
+              echo "::error::could not check whether ${IMAGE_REF} exists (HTTP ${status})"
+              exit 1
+              ;;
+          esac
 
       - name: Configure public ECR credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
