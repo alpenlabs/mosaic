@@ -1314,7 +1314,7 @@ async fn test_e2e() {
 ///
 ///    cargo test --release -p mosaic-cac-protocol --lib -- tests::test_e2e_verifier_circuit \
 ///        --exact --ignored --nocapture
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a full verifier circuit and its sample proof"]
 async fn test_e2e_verifier_circuit() {
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
@@ -1576,7 +1576,7 @@ async fn run_e2e(circuit_path: PathBuf, tables_dir: PathBuf, test_vector: Vec<E2
 
                 // Dispatch the transfers (opens bulk streams and sends table data).
                 let garb_results =
-                    mock_dispatch_garbler(&mut garb_actions, &garbler_exec, &eval_peer_id).await;
+                    dispatch_table_transfers(&mut garb_actions, &garbler_exec, &eval_peer_id).await;
                 assert_eq!(garb_results.len(), N_EVAL_CIRCUITS); // GarblingTableTransferred
                 garb_results
             });
@@ -1894,6 +1894,51 @@ async fn mock_dispatch_garbler<SP: StorageProvider + StorageProviderMut>(
         }
     }
     garb_results
+}
+
+/// Runs every `TransferGarblingTable` action concurrently, each over its own pass of the
+/// circuit, so that no evaluator waits for its stream while another table is being sent.
+async fn dispatch_table_transfers<SP: StorageProvider + StorageProviderMut>(
+    actions: &mut Vec<
+        fasm::actions::Action<
+            mosaic_cac_types::state_machine::garbler::UntrackedAction,
+            GarblerTrackedActionTypes,
+        >,
+    >,
+    exec: &MosaicExecutor<SP, S3TableStore>,
+    peer_id: &PeerId,
+) -> Vec<mosaic_job_api::ActionCompletion> {
+    let seeds: Vec<_> = actions
+        .drain(..)
+        .map(|fasm_action| match &fasm_action {
+            fasm::actions::Action::Tracked(tracked) => match tracked.action() {
+                GarblerAction::TransferGarblingTable(seed) => *seed,
+                other => panic!("expected TransferGarblingTable, got {other:?}"),
+            },
+            _ => panic!("expected tracked action"),
+        })
+        .collect();
+    let transfers = seeds.into_iter().map(|seed| async move {
+        // Retry transient failures (evaluator may not have registered its bulk
+        // expectation yet).
+        let session = loop {
+            match ExecuteGarblerJob::begin_table_transfer(exec, peer_id, seed).await {
+                Ok(s) => break s,
+                Err(mosaic_job_api::CircuitError::TransientFailure(_)) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("begin_table_transfer failed: {e:?}"),
+            }
+        };
+        let GarblerCircuitSession::Transfer(session) = session else {
+            panic!("expected a transfer session");
+        };
+        match garb_coordinator(&exec.circuit_path, *session).await {
+            HandlerOutcome::Done(completion) => completion,
+            HandlerOutcome::Retry => panic!("table transfer asked for a retry"),
+        }
+    });
+    futures::future::join_all(transfers).await
 }
 
 use mosaic_job_api::ExecuteEvaluatorJob;
