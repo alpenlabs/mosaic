@@ -728,7 +728,7 @@ dependencies = [
 [[package]]
 name = "ckt-fmtv5-types"
 version = "0.1.0"
-source = "git+https://github.com/alpenlabs/ckt?tag=v0.4.0#8d598f20fe013efdd573c87b2191c48cd2fe5cc4"
+source = "git+https://github.com/alpenlabs/ckt?branch=feat%2Fproof-migrate#c8178636bf4c8f9f3add51a1b0ced2ae80df9ffd"
 dependencies = [
  "blake3",
  "cynosure",
@@ -740,7 +740,7 @@ dependencies = [
 [[package]]
 name = "ckt-gobble"
 version = "0.1.0"
-source = "git+https://github.com/alpenlabs/ckt?tag=v0.4.0#8d598f20fe013efdd573c87b2191c48cd2fe5cc4"
+source = "git+https://github.com/alpenlabs/ckt?branch=feat%2Fproof-migrate#c8178636bf4c8f9f3add51a1b0ced2ae80df9ffd"
 dependencies = [
  "bitvec",
  "blake3",
