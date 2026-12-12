@@ -706,10 +706,9 @@ pub(crate) async fn setup_transfer_session<SP: StorageProvider, TS: TableStore>(
 
     // Send translation material before the coordinator starts reading blocks.
     //
-    // Translation is exactly 4 MiB (128 wires × 256 × 8 × 16 bytes), which
-    // equals the net-svc wire frame limit (DEFAULT_MAX_FRAME_SIZE = 4 MiB).
-    // The frame adds a 4-byte length prefix, so a single write would exceed
-    // the limit. Split into chunks that fit comfortably within a frame.
+    // Translation is about 7.1 MiB (228 input wires × 256 × 8 × 16 bytes),
+    // which exceeds the net-svc wire frame limit (DEFAULT_MAX_FRAME_SIZE =
+    // 4 MiB). Split into chunks that fit comfortably within a frame.
     let translation_bytes = std::mem::take(&mut setup.translation_bytes);
 
     const MAX_CHUNK: usize = 2 * 1024 * 1024; // 2 MiB — well under 4 MiB frame limit

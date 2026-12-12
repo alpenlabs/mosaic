@@ -172,7 +172,10 @@ macro_rules! evaluator_store_tests {
 
         fn signature(seed: u8) -> Signature {
             let mut bytes = [0u8; 64];
+            // The second-lowest byte keeps both scalars non-zero when the low byte wraps.
+            bytes[30] = 1;
             bytes[31] = seed.wrapping_add(1);
+            bytes[62] = 1;
             bytes[63] = seed.wrapping_add(2);
             Signature::from_bytes(bytes).expect("valid test signature")
         }

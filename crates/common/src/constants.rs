@@ -46,8 +46,9 @@ const _: () = assert!(
 pub const N_SETUP_INPUT_WIRES: usize = 32;
 /// Number of deposit input wire groups.
 pub const N_DEPOSIT_INPUT_WIRES: usize = 4;
-/// Number of withdrawal input wire groups.
-pub const N_WITHDRAWAL_INPUT_WIRES: usize = 128;
+/// Number of withdrawal input wire groups: one per byte of a compressed BLS12-381 Groth16
+/// proof (`A` 48 bytes, `B` 96 bytes, `C` 48 bytes).
+pub const N_WITHDRAWAL_INPUT_WIRES: usize = 192;
 /// Total number of input wire groups.
 pub const N_INPUT_WIRES: usize =
     N_SETUP_INPUT_WIRES + N_DEPOSIT_INPUT_WIRES + N_WITHDRAWAL_INPUT_WIRES;
@@ -60,7 +61,7 @@ pub const N_CHALLENGE_RESPONSE_CHUNKS: usize = N_OPEN_CIRCUITS;
 pub const N_ADAPTOR_MSG_CHUNKS: usize = N_DEPOSIT_INPUT_WIRES;
 
 /// Number of withdrawal wires per AdaptorMsgChunk.
-/// This divides evenly: 128 / 4 = 32 wires per chunk.
+/// This divides evenly: 192 / 4 = 48 wires per chunk.
 pub const WITHDRAWAL_WIRES_PER_ADAPTOR_CHUNK: usize =
     N_WITHDRAWAL_INPUT_WIRES / N_DEPOSIT_INPUT_WIRES;
 

@@ -40,7 +40,7 @@ class MosaicE2EDepositAfterWithdrawalTest(BaseTest):
         self.logger.info("*** DEPOSIT COMPLETED ***")
 
         # -- Initiate withdrawal (garbler side only) --
-        withdrawal_inputs = secrets.token_hex(128)
+        withdrawal_inputs = secrets.token_hex(192)
         garbler.mosaic_completeAdaptorSigs(garbler_tsid, deposit_id, withdrawal_inputs)
 
         wait_until(
@@ -54,7 +54,7 @@ class MosaicE2EDepositAfterWithdrawalTest(BaseTest):
         # Check 2: re-initiating withdrawal on the same deposit should fail
         # RPC error code 12 = InvalidInputForState (tableset is no longer SetupComplete)
         try:
-            garbler.mosaic_completeAdaptorSigs(garbler_tsid, deposit_id, secrets.token_hex(128))
+            garbler.mosaic_completeAdaptorSigs(garbler_tsid, deposit_id, secrets.token_hex(192))
             raise AssertionError("expected withdrawal to fail on consumed garbler")
         except RpcError as e:
             self.logger.info(
@@ -97,7 +97,7 @@ class MosaicE2EDepositAfterWithdrawalTest(BaseTest):
                 evaluator_tsid,
                 deposit_id,
                 {
-                    "withdrawal_inputs": secrets.token_hex(128),
+                    "withdrawal_inputs": secrets.token_hex(192),
                     "completed_signatures": completed_adaptor_sigs,
                 },
             )

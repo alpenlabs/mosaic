@@ -31,7 +31,7 @@ class MosaicE2EEvaluatorFailTest(BaseTest):
         )
         self.logger.info("*** DEPOSIT COMPETED ***")
 
-        witndrawal_inputs = secrets.token_hex(128)
+        witndrawal_inputs = secrets.token_hex(192)
         handle_withdrawal(
             self.logger,
             garbler,

@@ -760,7 +760,7 @@ proptest! {
 
     #[test]
     fn test_adaptor_msg_chunk_fits_in_frame(chunk in arb_adaptor_msg_chunk()) {
-        // AdaptorMsgChunk: ~1.6 MB uncompressed
+        // AdaptorMsgChunk: ~2.0 MB uncompressed
         assert_fits_in_frame(&chunk, "AdaptorMsgChunk", Compress::Yes);
         assert_fits_in_frame(&chunk, "AdaptorMsgChunk", Compress::No);
     }

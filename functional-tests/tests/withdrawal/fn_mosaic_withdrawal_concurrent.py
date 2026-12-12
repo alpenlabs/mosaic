@@ -29,7 +29,7 @@ class MosaicConcurrentWithdrawalTest(BaseTest):
         tsid_map = handle_setup_and_deposits(self.logger, rpcs, NETWORK_SIZE, deposits_idxs)
 
         # Single withdrawal: deposit 0, evaluator node 0 vs all its garblers
-        withdrawal_inputs = secrets.token_hex(128)
+        withdrawal_inputs = secrets.token_hex(192)
         withdrawal_evaluator = 0
         withdrawal_deposit = 0
         handle_concurrent_withdrawal(

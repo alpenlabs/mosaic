@@ -96,7 +96,7 @@ Logs are written in tests data directory:
 
 The custom [circuit](./functional-tests/artifacts/mosaic_depositidx_ckt.v5c) used in the functional tests mirrors the full circuit's input/output wire structure but with simplified logic: its output is determined entirely by the least significant bit (LSB) of the deposit inputs. This allows valid and invalid counter-proofs to be trivially simulated for tests by choosing odd or even deposit indices.
 
-The circuit was generated from [g16@`7779611`](https://github.com/alpenlabs/g16/commit/7779611ab3cbf69113dce0e0e22b48a721fca5d6).
+The circuit has the input wires of the BLS12-381 Groth16 verifier circuit: 36 bytes of setup and deposit inputs followed by a 192-byte compressed proof. It was generated from the `feat/proof-migrate` branch of [g16](https://github.com/alpenlabs/g16) with `g16gen/example_config/bls12_381_stub_compile_time.json`.
 
 This is the **same circuit** as the unit-test artifact at `artifacts/g16.v5c` (referenced from
 `crates/cac/protocol/src/tests.rs`); the two files are byte-identical, just stored under different

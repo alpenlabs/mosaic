@@ -59,7 +59,7 @@ sender then retries the whole message.
   connection at the same priority, and quinn alternates between them, so K
   concurrent messages of size S all finish after about K × S / throughput. K
   is capped by the 100 concurrent streams a node accepts per connection. A
-  garbler sends a setup's 164 commit chunks at once, so a single setup reaches
+  garbler sends a setup's 228 commit chunks at once, so a single setup reaches
   that cap: about 285 MB, roughly 12 minutes at 400 KB/s. quinn's 10 MB send
   window limits how much data is buffered, not how long a stream waits.
 - On the sender, `[network.client] ack_timeout_secs` bounds the write and the

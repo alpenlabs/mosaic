@@ -1241,24 +1241,30 @@ async fn handle_evaluator_finds_fault_secret<SP: StorageProvider + StorageProvid
 use fasm::StateMachine;
 use mosaic_storage_api::{StorageProvider, StorageProviderMut};
 
+/// One run of the protocol: the circuit inputs, and whether the evaluator is expected to
+/// learn the fault secret (the circuit outputs 0).
+type E2eVector = (SetupInputs, DepositInputs, WithdrawalInputs, bool);
+
 #[tokio::test]
 // OPTIONAL steps to regenerate artifacts/g16.v5c yourself:
 //
-// The circuit comes from the g16 repo, branch test/simple_circuit_postaudit_smallest.
-// That branch builds a sample ckt meant for test purposes only; its function is:
+// The circuit comes from the g16 repo, branch feat/proof-migrate. Its stub circuit has the
+// input wires of the BLS12-381 Groth16 verifier (36-byte message, 192-byte compressed
+// proof) and is meant for test purposes only; its function is:
 //   combine_all_wires <- AND(all_wires) // we use up all input wires
 //   wire_a <-XOR(combine_all_wires, combine_all_wires) // wire_a is now always zero
 //   output_wire <-  wire_a  OR deposit_id_lsb // result is dependent only on deposit_id_lsb
-// The branch pins its ckt deps to the rev used by this workspace (see Cargo.toml),
+// The branch pins its ckt deps to the branch used by this workspace (see Cargo.toml),
 // so g16gen + the bundled `lvl` tool emit the current v5c memo/header format. There is
 // no separate ckt clone: ckt-lvl is a cargo dependency of g16. Generation is fully
 // deterministic, so the output is byte-for-byte identical to the checked-in artifact.
 //
-// 1. Clone g16 and switch to branch test/simple_circuit_postaudit_smallest
+// 1. Clone g16 and switch to branch feat/proof-migrate
 //
-// 2. Generate the v5a circuit (prints "Primary input count: 1312"):
+// 2. Generate the v5a circuit (prints "Primary input count: 1824"):
 //
-//    cargo run -p g16gen --release -- generate 6
+//    cargo run -p g16gen --release -- generate \
+//        g16gen/example_config/bls12_381_stub_compile_time.json
 //
 // 3. Preallocate into v5c (ckt-lvl is a git dep, so build it then run the binary):
 //
@@ -1271,7 +1277,6 @@ use mosaic_storage_api::{StorageProvider, StorageProviderMut};
 //    cargo test --release -p mosaic-cac-protocol --lib -- tests::test_e2e --exact --nocapture
 
 async fn test_e2e() {
-    use mosaic_cac_types::WithdrawalInputs;
     use mosaic_common::constants::N_SETUP_INPUT_WIRES;
 
     let test_vector = {
@@ -1294,20 +1299,94 @@ async fn test_e2e() {
         test_vecs
     };
 
+    let circuit_path = PathBuf::from(env!("MOSAIC_ARTIFACTS_DIR")).join("g16.v5c");
+    run_e2e(circuit_path, temp_dir(), test_vector).await;
+}
+
+/// Runs the flow over a Groth16 verifier circuit and a sample proof for it, both produced
+/// by the g16 repo (`g16-pipeline sample-sp1-bls12-381` and `gen-bls12-381`).
+///
+/// - `MOSAIC_E2E_CIRCUIT`: path of the v5c circuit
+/// - `MOSAIC_E2E_SAMPLE`: path of the `sample.json` the circuit's verifying key was written with
+/// - `MOSAIC_E2E_DIR`: directory for the garbling tables, which take `N_EVAL_CIRCUITS` times the
+///   size of one table
+/// - `MOSAIC_E2E_CASES`: comma-separated subset of `valid,swapped_a_c,flipped_bit` (default: all)
+///
+///    cargo test --release -p mosaic-cac-protocol --lib -- tests::test_e2e_verifier_circuit \
+///        --exact --ignored --nocapture
+#[tokio::test]
+#[ignore = "needs a full verifier circuit and its sample proof"]
+async fn test_e2e_verifier_circuit() {
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let circuit_path = PathBuf::from(env("MOSAIC_E2E_CIRCUIT"));
+    let tables_dir = PathBuf::from(env("MOSAIC_E2E_DIR"));
+    let sample = std::fs::read_to_string(env("MOSAIC_E2E_SAMPLE")).unwrap();
+    let cases = std::env::var("MOSAIC_E2E_CASES")
+        .unwrap_or_else(|_| "valid,swapped_a_c,flipped_bit".to_string());
+
+    let setup_inputs: SetupInputs = json_hex_field(&sample, "operator_pubkey");
+    let game_idx: u32 = json_field(&sample, "game_idx").parse().unwrap();
+    let deposit_inputs: DepositInputs = game_idx.to_le_bytes();
+
+    let vectors: Vec<E2eVector> = cases
+        .split(',')
+        .map(|case| {
+            // A valid proof makes the circuit output 1, which keeps the fault secret hidden.
+            let (field, reveals_secret) = match case.trim() {
+                "valid" => ("groth16_proof", false),
+                "swapped_a_c" => ("groth16_proof_swapped_a_c", true),
+                "flipped_bit" => ("groth16_proof_flipped_bit", true),
+                other => panic!("unknown case {other}"),
+            };
+            let withdrawal_inputs: WithdrawalInputs = json_hex_field(&sample, field);
+            (
+                setup_inputs,
+                deposit_inputs,
+                withdrawal_inputs,
+                reveals_secret,
+            )
+        })
+        .collect();
+
+    run_e2e(circuit_path, tables_dir, vectors).await;
+}
+
+/// The value of a top-level string or number field of a flat JSON object.
+fn json_field<'a>(json: &'a str, name: &str) -> &'a str {
+    let key = format!("\"{name}\":");
+    let start = json
+        .find(&key)
+        .unwrap_or_else(|| panic!("missing field {name}"))
+        + key.len();
+    let rest = json[start..].trim_start();
+    let end = rest.find([',', '\n', '}']).unwrap_or(rest.len());
+    rest[..end].trim().trim_matches('"')
+}
+
+/// A hex string field of a flat JSON object as an `N`-byte array.
+fn json_hex_field<const N: usize>(json: &str, name: &str) -> [u8; N] {
+    let hex = json_field(json, name);
+    assert_eq!(hex.len(), 2 * N, "field {name} is not {N} bytes");
+    std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+}
+
+/// Runs setup, deposit and disputed withdrawal between one garbler and one evaluator for
+/// each vector, with garbling tables stored under `tables_dir`.
+async fn run_e2e(circuit_path: PathBuf, tables_dir: PathBuf, test_vector: Vec<E2eVector>) {
     for (iter, (setup_inputs, deposit_inputs, withdrawal_input, reveals_secret)) in
         test_vector.into_iter().enumerate()
     {
         println!("ITERATION {}", iter + 1);
+        let started = std::time::Instant::now();
         let mut garb_rng = ChaCha20Rng::seed_from_u64(42);
         let mut eval_rng = ChaCha20Rng::seed_from_u64(43);
 
-        let temp_dir = temp_dir();
+        let temp_dir = tables_dir.clone();
         let prefix = "garbling-tables";
         std::fs::create_dir_all(temp_dir.clone()).unwrap();
         let local = LocalFileSystem::new_with_prefix(temp_dir.clone()).unwrap();
         let ts = S3TableStore::new(Arc::new(local) as Arc<dyn ObjectStore>, prefix);
 
-        let circuit_path = PathBuf::from(env!("MOSAIC_ARTIFACTS_DIR")).join("g16.v5c");
         assert!(
             std::fs::exists(circuit_path.clone()).unwrap(),
             "expects v5c format ckt file on circuit_path"
@@ -1390,7 +1469,7 @@ async fn test_e2e() {
             net_client_evaluator.clone(),
         )
         .await;
-        println!("commit msg prepared");
+        println!("commit msg prepared at {:.1?}", started.elapsed());
 
         handle_garbler_waits_for_challenge(
             &mut garbler_exec,
@@ -1601,7 +1680,7 @@ async fn test_e2e() {
         )
         .await;
 
-        println!("setup complete");
+        println!("setup complete at {:.1?}", started.elapsed());
 
         let deposit_id = {
             let mut empty: [u8; 32] = [0; 32];
@@ -1668,10 +1747,7 @@ async fn test_e2e() {
         )
         .await;
 
-        println!("Withdrawal Stage");
-        // STARTING WITHDRAWAL STAGE for Disputed Withdrawal
-
-        println!("Withdrawal Stage");
+        println!("Withdrawal Stage at {:.1?}", started.elapsed());
         // STARTING WITHDRAWAL STAGE for Disputed Withdrawal
 
         let on_chain_sigs = handle_garbler_completes_signatures(
@@ -1683,6 +1759,7 @@ async fn test_e2e() {
         )
         .await;
 
+        let evaluation_started = std::time::Instant::now();
         handle_evaluator_finds_fault_secret(
             &mut eval_exec,
             &garbler_peer_id,
@@ -1691,6 +1768,11 @@ async fn test_e2e() {
             deposit_id,
         )
         .await;
+        println!(
+            "evaluation took {:.1?}, iteration {:.1?}",
+            evaluation_started.elapsed(),
+            started.elapsed()
+        );
 
         let eval_state = eval_storage
             .evaluator_state(&garbler_peer_id)

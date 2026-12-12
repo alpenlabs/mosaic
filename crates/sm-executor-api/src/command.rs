@@ -325,7 +325,7 @@ mod tests {
             }
         ));
 
-        let cmd = SmCommand::disputed_withdrawal_garbler(peer_id, deposit_id, [7; 128]);
+        let cmd = SmCommand::disputed_withdrawal_garbler(peer_id, deposit_id, [7; 192]);
         assert_eq!(cmd.role(), SmRole::Garbler);
         assert!(matches!(
             cmd.kind,

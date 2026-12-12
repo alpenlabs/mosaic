@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 /// Total number of handler invocations that will call [`PolynomialCache::mark_completed`]
 /// for a single seed.
 ///
-/// - `N_INPUT_WIRES + 1` commitment jobs (164 input wires + 1 output wire)
+/// - `N_INPUT_WIRES + 1` commitment jobs (228 input wires + 1 output wire)
 /// - `N_CIRCUITS + 1` share jobs (181 circuit indices + 1 reserved index)
 const EXPECTED_TOTAL_USES: usize = (N_INPUT_WIRES + 1) + (N_CIRCUITS + 1);
 

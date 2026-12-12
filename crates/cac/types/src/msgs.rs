@@ -185,7 +185,7 @@ pub struct AdaptorMsgChunk {
     pub chunk_index: u8,
     /// Single deposit adaptor for this chunk's deposit wire
     pub deposit_adaptor: Adaptor,
-    /// Adaptor signatures for 32 withdrawal wires × 256 values each.
+    /// Adaptor signatures for 48 withdrawal wires × 256 values each.
     pub withdrawal_adaptors: WithdrawalAdaptorsChunk,
 }
 

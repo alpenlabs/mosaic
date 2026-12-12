@@ -60,7 +60,7 @@ def create_deposit_id(deposit_idx: int) -> str:
 
 def generate_sighashes() -> list[list[int]]:
     """Generate a list of n random sighashes, each as a list of 32 bytes."""
-    n = 4 + 128
+    n = 4 + 192
     return [list(secrets.token_bytes(32)) for _ in range(n)]
 
 
