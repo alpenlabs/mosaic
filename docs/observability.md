@@ -2,8 +2,9 @@
 
 ## Monitor setup
 
-Check both nodes of a pair. Each node lists only its own tablesets, and only
-the JSON string `"SetupComplete"` means a tableset can accept new deposits.
+Check both nodes of a pair. Each node lists only its own tablesets. The
+count below tracks the exact `"SetupComplete"` status. Tablesets in
+`Contest` or `Consumed` also accept new deposits.
 Use the [garbling progress logs](#garbling-progress-logs) to investigate a
 slow phase. A log summary can also mean timeout or failure.
 
@@ -40,7 +41,7 @@ def describe(status):
         return "Aborted: " + status["Aborted"]["reason"]
     for state in ("Contest", "Consumed"):
         if state in status:
-            return state + " (no new deposits)"
+            return state
     raise ValueError(f"unexpected status: {status!r}")
 
 
@@ -54,11 +55,15 @@ def snapshot(call):
     >>> call = Mock(side_effect=[["a"], "SetupComplete", ["a", "b"], "SetupComplete", None])
     >>> snapshot(call)
     a SetupComplete
-    1/1 ready locally
+    1/1 in SetupComplete locally
     >>> snapshot(call)
     a SetupComplete
     b null (missing or uninitialized)
-    1/2 ready locally
+    1/2 in SetupComplete locally
+    >>> snapshot(Mock(side_effect=[["a", "b"], {"Contest": {}}, {"Consumed": {}}]))
+    a Contest
+    b Consumed
+    0/2 in SetupComplete locally
     """
     ids = call("mosaic_listTablesets", [])
     if not isinstance(ids, list):
@@ -67,20 +72,20 @@ def snapshot(call):
         print("No local tablesets listed")
         return
 
-    ready = 0
+    complete = 0
     failed = False
     for tsid in ids:
         try:
             status = call("mosaic_getTablesetStatus", [tsid])
             print(tsid, describe(status))
-            ready += status == "SetupComplete"
+            complete += status == "SetupComplete"
         except errors as exc:
             print(tsid, "status request failed:", exc)
             failed = True
     if failed:
-        print("Partial snapshot, ready count unavailable")
+        print("Partial snapshot, SetupComplete count unavailable")
     else:
-        print(f"{ready}/{len(ids)} ready locally")
+        print(f"{complete}/{len(ids)} in SetupComplete locally")
 
 
 if __name__ == "__main__":
@@ -106,8 +111,9 @@ python3 monitor.py http://127.0.0.1:8001   # node 2
 
 Check that the expected IDs appear on each node. `Incomplete.details` is
 diagnostic text. If setup aborts, read `Aborted.reason` before starting a
-new setup. `Contest` is an active dispute and `Consumed` is a spent tableset.
-Neither can accept new deposits. An empty list, a `null` status or a failed
+new setup. `Contest` means a withdrawal is in progress. Once it reaches
+`Consumed`, the same setup cannot serve another withdrawal, but the tableset
+can still accept new deposits. An empty list, a `null` status or a failed
 request cannot confirm setup.
 
 Run `python3 -m doctest monitor.py` to check the count when a new ID appears.
