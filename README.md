@@ -33,7 +33,9 @@ docker compose up -d --build mosaic_1 mosaic_2
 docker compose logs -f mosaic_1 mosaic_2
 ```
 
-RPC is exposed on `127.0.0.1:8000` (node 1) and `127.0.0.1:8001` (node 2). To shut down:
+Use the private RPC endpoints at `127.0.0.1:8000` (node 1) and `127.0.0.1:8001` (node 2) to [monitor setup](docs/observability.md#monitor-setup) on both nodes.
+
+To shut down:
 
 ```bash
 docker compose down

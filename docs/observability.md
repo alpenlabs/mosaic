@@ -1,4 +1,118 @@
-# Garbling Progress Logs
+# Observability
+
+## Monitor setup
+
+Check both nodes of a pair. Each node lists only its own tablesets, and only
+the JSON string `"SetupComplete"` means a tableset can accept new deposits.
+Use the [garbling progress logs](#garbling-progress-logs) to investigate a
+slow phase. A log summary can also mean timeout or failure.
+
+Keep the unauthenticated HTTP RPC endpoint private. Save this Python 3
+example as `monitor.py`. It uses only the standard library and lists the IDs
+again every five seconds so new setups appear automatically.
+
+```python
+import json
+import sys
+import time
+from http.client import HTTPException
+from urllib.request import Request, urlopen
+
+
+def rpc(method, params):
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    request = Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urlopen(request, timeout=5) as response:
+        reply = json.load(response)
+    if "error" in reply:
+        raise ValueError(reply["error"])
+    return reply["result"]
+
+
+def describe(status):
+    if status == "SetupComplete":
+        return status
+    if status is None:
+        return "null (missing or uninitialized)"
+    if "Incomplete" in status:
+        return "Incomplete: " + status["Incomplete"]["details"]
+    if "Aborted" in status:
+        return "Aborted: " + status["Aborted"]["reason"]
+    for state in ("Contest", "Consumed"):
+        if state in status:
+            return state + " (no new deposits)"
+    raise ValueError(f"unexpected status: {status!r}")
+
+
+errors = (OSError, HTTPException, ValueError, KeyError, TypeError)
+
+
+def snapshot(call):
+    """Print one node's current setup state.
+
+    >>> from unittest.mock import Mock
+    >>> call = Mock(side_effect=[["a"], "SetupComplete", ["a", "b"], "SetupComplete", None])
+    >>> snapshot(call)
+    a SetupComplete
+    1/1 ready locally
+    >>> snapshot(call)
+    a SetupComplete
+    b null (missing or uninitialized)
+    1/2 ready locally
+    """
+    ids = call("mosaic_listTablesets", [])
+    if not isinstance(ids, list):
+        raise ValueError("expected a list of tableset IDs")
+    if not ids:
+        print("No local tablesets listed")
+        return
+
+    ready = 0
+    failed = False
+    for tsid in ids:
+        try:
+            status = call("mosaic_getTablesetStatus", [tsid])
+            print(tsid, describe(status))
+            ready += status == "SetupComplete"
+        except errors as exc:
+            print(tsid, "status request failed:", exc)
+            failed = True
+    if failed:
+        print("Partial snapshot, ready count unavailable")
+    else:
+        print(f"{ready}/{len(ids)} ready locally")
+
+
+if __name__ == "__main__":
+    url = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
+    try:
+        while True:
+            print(time.strftime("%H:%M:%S"), url)
+            try:
+                snapshot(rpc)
+            except errors as exc:
+                print("List request failed:", exc)
+            time.sleep(5)
+    except KeyboardInterrupt:
+        pass
+```
+
+Run one command per terminal for the Docker pair. Stop with Ctrl+C.
+
+```sh
+python3 monitor.py                         # node 1 (default)
+python3 monitor.py http://127.0.0.1:8001   # node 2
+```
+
+Check that the expected IDs appear on each node. `Incomplete.details` is
+diagnostic text. If setup aborts, read `Aborted.reason` before starting a
+new setup. `Contest` is an active dispute and `Consumed` is a spent tableset.
+Neither can accept new deposits. An empty list, a `null` status or a failed
+request cannot confirm setup.
+
+Run `python3 -m doctest monitor.py` to check the count when a new ID appears.
+
+## Garbling Progress Logs
 
 Long-running garbling phases emit periodic INFO heartbeats on the
 `mosaic_progress` tracing target. Filter with `RUST_LOG=mosaic_progress=info`
