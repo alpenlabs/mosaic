@@ -431,10 +431,16 @@ pub(crate) const TRANSFER_OUTBOX_DEPTH: usize = 8;
 /// window closed indefinitely, leaking the drain thread and bulk stream.
 const TRANSFER_CHUNK_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long `finish` waits for the drain to flush the outbox tail and FIN.
-/// Under the coordinator's per-worker finish window; on expiry the table
-/// retries (idempotent — a receipted table drops as `AlreadyComplete`).
-const DRAIN_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time [`TransferSession`] `finish` waits for the drain to flush the
+/// outbox tail and send FIN.
+///
+/// Sized to let a full outbox tail (`transfer_outbox_depth + 1` buffered chunks)
+/// drain to a slow peer while staying below the coordinator's per-worker finish
+/// window (`COORDINATOR_FINISH_TIMEOUT`) with headroom for cancellation
+/// teardown. On expiry, `finish` cancels the drain, awaits stream reset, and
+/// returns [`HandlerOutcome::Retry`] (idempotent: a receipted table drops as
+/// [`CircuitError::AlreadyComplete`]).
+pub const DRAIN_FINISH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Wire-side stage meter owned by the outbox drain, logged as `table.wire`.
 ///
