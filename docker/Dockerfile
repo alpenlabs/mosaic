@@ -49,6 +49,7 @@ ARG TARGETARCH
 ARG FDB_VERSION=7.3.75
 RUN FDB_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "amd64") \
     && apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends adduser ca-certificates curl \
     && curl -fsSLO --proto "=https" --tlsv1.2 \
     "https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}/foundationdb-clients_${FDB_VERSION}-1_${FDB_ARCH}.deb" \
