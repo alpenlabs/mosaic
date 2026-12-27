@@ -7,8 +7,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use ed25519_dalek::SigningKey;
-use mosaic_job_executors::evaluator::BULK_READ_TIMEOUT;
-use mosaic_job_scheduler::{GarblingConfig, JobSchedulerConfig, PoolConfig};
+use mosaic_job_executors::{circuit_sessions::DRAIN_FINISH_TIMEOUT, evaluator::BULK_READ_TIMEOUT};
+use mosaic_job_scheduler::{
+    GarblingConfig, JobSchedulerConfig, PoolConfig, garbling::COORDINATOR_FINISH_TIMEOUT,
+};
 use mosaic_net_client::NetClientConfig;
 use mosaic_net_svc::{CongestionController, NetServiceConfig, PeerConfig, PeerId};
 use mosaic_sm_executor_api::SmExecutorConfig;
@@ -651,6 +653,19 @@ fn decode_exact_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]>
     }
     Ok(out)
 }
+
+/// Minimum headroom between the transfer drain finish timeout and the
+/// coordinator's per-worker finish timeout so cancellation and stream reset
+/// complete before the coordinator gives up on the worker.
+const FINISH_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+
+const _: () = assert!(
+    COORDINATOR_FINISH_TIMEOUT
+        .as_nanos()
+        .saturating_sub(DRAIN_FINISH_TIMEOUT.as_nanos())
+        >= FINISH_TIMEOUT_MARGIN.as_nanos(),
+    "COORDINATOR_FINISH_TIMEOUT must exceed DRAIN_FINISH_TIMEOUT by at least 30 s",
+);
 
 const DEFAULT_LOG_FILTER: &str = "info";
 const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 5;

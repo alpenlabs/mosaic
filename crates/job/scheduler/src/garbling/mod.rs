@@ -87,6 +87,16 @@ const GATE_SIZE: usize = 12;
 // Configuration
 // ════════════════════════════════════════════════════════════════════════════
 
+/// Maximum time the coordinator waits for each worker's finish report after
+/// sending `FinishPass`.
+///
+/// Must exceed the executor's transfer drain finish timeout
+/// (`DRAIN_FINISH_TIMEOUT`) with headroom for cancellation teardown. If this
+/// timeout expires while a worker is still finalizing a session, the
+/// coordinator requeues every session assigned to that worker and a late
+/// finish report can race the next pass.
+pub const COORDINATOR_FINISH_TIMEOUT: Duration = Duration::from_secs(630);
+
 /// Configuration for the garbling coordinator.
 #[derive(Debug, Clone)]
 pub struct GarblingConfig {
@@ -742,13 +752,12 @@ async fn run_pass(
     meter.summary();
 
     // ── Finalize surviving sessions ──────────────────────────────────
-    collect_finish_reports_with_timeout(
+    collect_finish_reports(
         &active_worker_ids,
         &mut active_jobs_by_worker,
         workers,
         completion_tx,
         fault_tx,
-        Duration::from_secs(60),
         pending_retry,
     )
     .await;
@@ -1009,7 +1018,7 @@ async fn collect_finish_reports(
         workers,
         completion_tx,
         fault_tx,
-        Duration::from_secs(60),
+        COORDINATOR_FINISH_TIMEOUT,
         pending_retry,
     )
     .await;
