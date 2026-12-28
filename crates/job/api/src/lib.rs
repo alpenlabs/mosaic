@@ -39,7 +39,7 @@ mod hint;
 mod priority;
 mod submission;
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use std::{any::Any, future::Future, pin::Pin, sync::Arc, time::Instant};
 
 pub use hint::{HintKey, HintKind};
 
@@ -134,11 +134,71 @@ pub struct OwnedBlock {
     pub num_gates: usize,
 }
 
-/// A chunk of blocks shared across worker threads via `Arc`.
+/// A chunk of circuit gates shared across worker threads via [`Arc`].
+///
+/// Supports both legacy `v5c` block copies and zero-copy pre-decoded `CKT6`
+/// Tier-3 batches.
 #[derive(Debug, Clone)]
-pub struct OwnedChunk {
-    /// The blocks in this chunk.
-    pub blocks: Vec<OwnedBlock>,
+pub enum OwnedChunk {
+    /// Legacy `v5c` blocks copied from the `v5c` streaming reader.
+    V5c {
+        /// The blocks in this chunk.
+        blocks: Vec<OwnedBlock>,
+    },
+    /// Zero-copy pre-decoded and validated `CKT6` Tier-3 batch.
+    V6(Arc<ckt_fmtv6::DecodedBatch>),
+}
+
+impl OwnedChunk {
+    /// Wrap legacy `v5c` blocks into an [`OwnedChunk`].
+    pub fn from_v5c_blocks(blocks: Vec<OwnedBlock>) -> Self {
+        Self::V5c { blocks }
+    }
+
+    /// Wrap a pre-decoded `CKT6` batch into an [`OwnedChunk`] without copying.
+    pub fn from_v6_batch(batch: Arc<ckt_fmtv6::DecodedBatch>) -> Self {
+        Self::V6(batch)
+    }
+
+    /// Create an empty chunk containing zero gates.
+    pub fn empty() -> Self {
+        Self::V5c { blocks: Vec::new() }
+    }
+
+    /// Return the total number of gates carried by this chunk.
+    pub fn total_gates(&self) -> usize {
+        match self {
+            Self::V5c { blocks } => blocks.iter().map(|b| b.num_gates).sum(),
+            Self::V6(batch) => batch.total_gates,
+        }
+    }
+
+    /// Return the precomputed AND-gate count when available (`CKT6`), or `None`
+    /// for `v5c` blocks whose bitmap has not yet been scanned.
+    pub fn total_and_gates(&self) -> Option<usize> {
+        match self {
+            Self::V5c { .. } => None,
+            Self::V6(batch) => Some(batch.total_and_gates),
+        }
+    }
+
+    /// Approximate decoded gate byte volume for pass-throughput accounting.
+    pub fn approx_gate_bytes(&self) -> u64 {
+        match self {
+            Self::V5c { blocks } => blocks
+                .iter()
+                .map(|b| (b.gate_data.len() + b.gate_types.len()) as u64)
+                .sum(),
+            Self::V6(batch) => batch
+                .chunks
+                .iter()
+                .map(|c| {
+                    let wire_bytes = (c.gate_count() as u64).saturating_mul(12);
+                    wire_bytes.saturating_add(c.types().len() as u64)
+                })
+                .sum(),
+        }
+    }
 }
 
 /// A live circuit session driven block-by-block by the garbling coordinator.
@@ -148,7 +208,6 @@ pub struct OwnedChunk {
 /// The coordinator reads circuit blocks, wraps them in `Arc<OwnedChunk>`,
 /// and calls `process_chunk` on all active sessions. After all blocks are
 /// processed, the coordinator calls `finish` to produce the completion.
-/// A live circuit session driven block-by-block by the garbling coordinator.
 ///
 /// This trait is **dyn-compatible** (uses `Pin<Box<dyn Future>>`) so the
 /// coordinator can hold heterogeneous sessions (garbling commitment,
@@ -180,6 +239,51 @@ pub trait CircuitSession: Send {
     /// Extracts output labels, computes commitments, translates evaluation
     /// results, etc. Returns the action completion to deliver to the SM.
     fn finish(self: Box<Self>) -> Pin<Box<dyn Future<Output = HandlerOutcome> + Send>>;
+
+    /// Optional read-only downcast hook used by [`SessionFactory::try_batch_compute_sessions`]
+    /// to verify batch eligibility before taking ownership of any sessions.
+    fn as_any(&self) -> Option<&(dyn Any + Send)> {
+        None
+    }
+
+    /// Optional type-erased ownership transfer for [`SessionFactory::try_batch_compute_sessions`].
+    ///
+    /// Callers must verify eligibility via [`as_any`](Self::as_any) before
+    /// consuming sessions. Implementations that support lockstep compute
+    /// batching override both `as_any` and `into_any`.
+    fn into_any(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+}
+
+/// A lockstep batch of homogeneous compute-only (`G3`/`E3`) circuit sessions.
+///
+/// Driven identically to [`CircuitSession`], except [`finish`](Self::finish)
+/// returns one [`HandlerOutcome`] per lane in the exact order the sessions
+/// were supplied to [`SessionFactory::try_batch_compute_sessions`].
+pub trait BatchedCircuitSession: Send {
+    /// Number of compute sessions running in lockstep inside this batch.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if this batch contains zero sessions.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Process one shared circuit chunk across all lanes in lockstep.
+    fn process_chunk(
+        &mut self,
+        chunk: &Arc<OwnedChunk>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CircuitError>> + Send + '_>>;
+
+    /// Abort all sessions in the batch cleanly.
+    fn abort(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        drop(self);
+        Box::pin(async {})
+    }
+
+    /// Finalize all lanes and return their [`HandlerOutcome`]s in input order.
+    fn finish(self: Box<Self>) -> Pin<Box<dyn Future<Output = Vec<HandlerOutcome>> + Send>>;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -292,6 +396,27 @@ pub trait SessionFactory: Send + Sync + 'static {
     /// - [`CircuitError::SetupFailed`] — permanent; the coordinator logs an error and drops the job
     ///   (programming bug).
     fn create_session<'a>(&'a self, job: &'a PendingCircuitJob) -> CreateSessionFuture<'a>;
+
+    /// Preferred lockstep SIMD lane width for homogeneous compute (`G3`/`E3`)
+    /// batches (`8`, `4`, `2`, or `1` to disable batching).
+    ///
+    /// Executors backed by `ckt-gobble` return `ckt_gobble::preferred_lockstep_width()`.
+    fn preferred_lockstep_width(&self) -> usize {
+        4
+    }
+
+    /// Optionally pack homogeneous compute sessions (`G3`/`E3` only) assigned
+    /// to one worker into a lockstep SIMD [`BatchedCircuitSession`].
+    ///
+    /// Implementations that do not support lockstep batching (or receive
+    /// ineligible sessions) return `Err(sessions)` leaving every session
+    /// untouched.
+    fn try_batch_compute_sessions(
+        &self,
+        sessions: Vec<Box<dyn CircuitSession>>,
+    ) -> Result<Box<dyn BatchedCircuitSession>, Vec<Box<dyn CircuitSession>>> {
+        Err(sessions)
+    }
 }
 
 /// Blanket impl: any executor that implements both garbler and evaluator
@@ -341,6 +466,17 @@ where
                 }
             }
         })
+    }
+
+    fn preferred_lockstep_width(&self) -> usize {
+        <D as ExecuteGarblerJob>::preferred_lockstep_width(self)
+    }
+
+    fn try_batch_compute_sessions(
+        &self,
+        sessions: Vec<Box<dyn CircuitSession>>,
+    ) -> Result<Box<dyn BatchedCircuitSession>, Vec<Box<dyn CircuitSession>>> {
+        <D as ExecuteGarblerJob>::try_batch_compute_sessions(self, sessions)
     }
 }
 
@@ -443,6 +579,24 @@ pub trait ExecuteGarblerJob: Send + Sync + 'static {
         peer_id: &PeerId,
         seed: GarblingSeed,
     ) -> impl Future<Output = Result<Self::Session, CircuitError>> + Send;
+
+    /// Preferred lockstep SIMD lane width (`8`, `4`, `2`, or `1`) for
+    /// homogeneous compute (`G3`/`E3`) batches on this CPU.
+    fn preferred_lockstep_width(&self) -> usize {
+        4
+    }
+
+    /// Optionally pack `8`, `4`, or `2` homogeneous compute (`G3`/`E3`) sessions
+    /// into a lockstep SIMD [`BatchedCircuitSession`].
+    ///
+    /// The default implementation declines batching and returns `sessions`
+    /// unchanged.
+    fn try_batch_compute_sessions(
+        &self,
+        sessions: Vec<Box<dyn CircuitSession>>,
+    ) -> Result<Box<dyn BatchedCircuitSession>, Vec<Box<dyn CircuitSession>>> {
+        Err(sessions)
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════

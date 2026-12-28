@@ -2,6 +2,7 @@
 filter = "info"
 
 [circuit]
+# Circuit file path (auto-detects `.v5c` and `.v6` / CKT6 formats).
 path = "/var/lib/mosaic/circuits/bridge.v5c"
 
 [network]
@@ -47,7 +48,10 @@ concurrency_per_worker = 8
 
 [job_scheduler.garbling]
 worker_threads = 4
-max_concurrent = 8
+# Concurrency caps per pass class (legacy `max_concurrent` is still accepted
+# as a fallback for either omitted field).
+max_concurrent_compute = 16
+max_concurrent_io = 8
 # Batch-coalescing window. A pass reads the full circuit file however few
 # sessions it serves and nothing can join mid-pass, so waiting to fill a
 # batch is far cheaper than a fragmented pass. A full batch starts early.

@@ -18,7 +18,7 @@ use config::{MIB, MosaicConfig, TableStoreBackend};
 use mimalloc::MiMalloc;
 use mosaic_cac_types::state_machine::{evaluator, garbler};
 // dependency to pass feature flag
-use mosaic_job_executors::MosaicExecutor;
+use mosaic_job_executors::{CircuitMetadata, MosaicExecutor};
 use mosaic_job_scheduler::JobScheduler;
 use mosaic_net_client::NetClient;
 use mosaic_net_svc::{NetService, PeerId};
@@ -226,12 +226,16 @@ where
     <<S as StorageProviderMut>::EvaluatorState as Commit>::Error: std::fmt::Debug + Send + 'static,
     TS: TableStore + Send + Sync + 'static,
 {
+    let circuit_metadata = Arc::new(
+        CircuitMetadata::load(&config.circuit.path).context("failed to load circuit metadata")?,
+    );
     let job_executor = MosaicExecutor::new(
         net_client.clone(),
         storage.clone(),
         table_store,
         config.circuit.path.clone(),
     )
+    .with_circuit_metadata(circuit_metadata)
     .with_transfer_outbox_depth(config.job_scheduler.garbling.transfer_outbox_depth);
     let hint_rx = net_client.handle().hint_streams().clone();
     let (job_scheduler, job_handle) = JobScheduler::new(

@@ -24,6 +24,7 @@ ark-ff.workspace = true
 bitvec.workspace = true
 blake3.workspace = true
 ckt-fmtv5-types.workspace = true
+ckt-fmtv6.workspace = true
 ckt-gobble.workspace = true
 cynosure.workspace = true
 futures = "0.3"

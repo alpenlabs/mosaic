@@ -3,7 +3,6 @@
 use std::time::{Duration, Instant};
 
 use bitvec::vec::BitVec;
-use ckt_fmtv5_types::v5::c::ReaderV5c;
 use ckt_gobble::{
     Ciphertext, Engine, InputTranslationMaterial, Label,
     traits::{EvaluationInstanceConfig, GobbleEngine},
@@ -1254,12 +1253,35 @@ pub(crate) async fn setup_evaluation_session<SP: StorageProvider, TS: TableStore
         .flatten()
         .ok_or(CircuitError::StorageUnavailable)?;
 
-    // ── Open circuit file for header + outputs ──────────────────────────
+    // ── Reuse cached circuit metadata + outputs ─────────────────────────
     // The coordinator handles actual block reading via the shared reader.
-    let reader = ReaderV5c::open(&ctx.circuit_path)
-        .map_err(|e| CircuitError::SetupFailed(format!("circuit open: {e}")))?;
-    let header = *reader.header();
-    let outputs = reader.outputs().to_vec();
+    let metadata = ctx.circuit_metadata().await?;
+    let outputs = metadata.outputs().to_vec();
+    if outputs.len() != 1 {
+        return Err(CircuitError::SetupFailed(format!(
+            "expected single output wire, got {}",
+            outputs.len()
+        )));
+    }
+    let expected_primary = (N_INPUT_WIRES as u64)
+        .checked_mul(8)
+        .ok_or_else(|| CircuitError::SetupFailed("primary input bit count overflow".into()))?;
+    if metadata.primary_inputs() > expected_primary {
+        return Err(CircuitError::SetupFailed(format!(
+            "circuit primary_inputs ({}) exceeds supported input bits ({expected_primary})",
+            metadata.primary_inputs()
+        )));
+    }
+    let min_scratch = metadata
+        .primary_inputs()
+        .checked_add(2)
+        .ok_or_else(|| CircuitError::SetupFailed("primary_inputs + 2 overflow".into()))?;
+    if metadata.scratch_space() < min_scratch {
+        return Err(CircuitError::SetupFailed(format!(
+            "circuit scratch_space ({}) is smaller than 2 + primary_inputs ({min_scratch})",
+            metadata.scratch_space()
+        )));
+    }
 
     // ── Load translation material from table store ──────────────────────
     let table_id = TableId {
@@ -1291,7 +1313,7 @@ pub(crate) async fn setup_evaluation_session<SP: StorageProvider, TS: TableStore
     };
 
     // ── Translate byte labels → bit labels ──────────────────────────────
-    let num_primary = header.primary_inputs as usize;
+    let num_primary = metadata.primary_inputs() as usize;
     let mut bit_labels: Vec<[u8; 16]> = Vec::with_capacity(num_primary);
     let mut input_values_bits = BitVec::new();
     let mut bit_count = 0;
@@ -1323,7 +1345,8 @@ pub(crate) async fn setup_evaluation_session<SP: StorageProvider, TS: TableStore
 
     // ── Create evaluation instance ──────────────────────────────────────
     let config = EvaluationInstanceConfig {
-        scratch_space: header.scratch_space as u32,
+        scratch_space: u32::try_from(metadata.scratch_space())
+            .map_err(|_| CircuitError::SetupFailed("scratch_space exceeds u32".into()))?,
         selected_primary_input_labels: &bit_labels,
         selected_primary_input_values: &input_values_bits,
         aes128_key: aes_key,
@@ -1351,7 +1374,7 @@ pub(crate) async fn setup_evaluation_session<SP: StorageProvider, TS: TableStore
         commitment,
         outputs,
         output_label_ct_bytes,
-        header.total_gates(),
+        metadata.total_gates(),
     ))
 }
 
