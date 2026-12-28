@@ -1929,7 +1929,7 @@ fn convert_chunk(
         blocks.push(convert_block(block, num_gates));
     }
 
-    OwnedChunk { blocks }
+    OwnedChunk::from_v5c_blocks(blocks)
 }
 
 /// Copied from scheduler/src/garbling

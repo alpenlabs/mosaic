@@ -7,8 +7,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use ed25519_dalek::SigningKey;
-use mosaic_job_executors::evaluator::BULK_READ_TIMEOUT;
-use mosaic_job_scheduler::{GarblingConfig, JobSchedulerConfig, PoolConfig};
+use mosaic_job_executors::{circuit_sessions::DRAIN_FINISH_TIMEOUT, evaluator::BULK_READ_TIMEOUT};
+use mosaic_job_scheduler::{
+    COORDINATOR_FINISH_TIMEOUT, GarblingConfig, JobSchedulerConfig, PoolConfig,
+};
 use mosaic_net_client::NetClientConfig;
 use mosaic_net_svc::{CongestionController, NetServiceConfig, PeerConfig, PeerId};
 use mosaic_sm_executor_api::SmExecutorConfig;
@@ -104,7 +106,11 @@ impl MosaicConfig {
             },
             garbling: GarblingConfig {
                 worker_threads: self.job_scheduler.garbling.worker_threads,
-                max_concurrent: self.job_scheduler.garbling.max_concurrent,
+                max_concurrent_compute: self
+                    .job_scheduler
+                    .garbling
+                    .effective_max_concurrent_compute(),
+                max_concurrent_io: self.job_scheduler.garbling.effective_max_concurrent_io(),
                 circuit_path: self.circuit.path.clone(),
                 batch_timeout: Duration::from_millis(self.job_scheduler.garbling.batch_timeout_ms),
                 chunk_timeout: Duration::from_secs(self.job_scheduler.garbling.chunk_timeout_secs),
@@ -150,8 +156,21 @@ impl MosaicConfig {
             );
         }
 
-        if self.job_scheduler.garbling.max_concurrent == 0 {
+        if self.job_scheduler.garbling.max_concurrent == Some(0) {
             bail!("job_scheduler.garbling.max_concurrent must be greater than zero");
+        }
+
+        if self
+            .job_scheduler
+            .garbling
+            .effective_max_concurrent_compute()
+            == 0
+        {
+            bail!("job_scheduler.garbling.max_concurrent_compute must be greater than zero");
+        }
+
+        if self.job_scheduler.garbling.effective_max_concurrent_io() == 0 {
+            bail!("job_scheduler.garbling.max_concurrent_io must be greater than zero");
         }
 
         if self.job_scheduler.garbling.worker_threads == 0 {
@@ -178,10 +197,10 @@ impl MosaicConfig {
         if max_chunk_stall.saturating_add(margin) >= BULK_READ_TIMEOUT {
             bail!(
                 "job_scheduler.garbling chunk_timeout_secs x chunk_stall_strikes (scaled for \
-                 co-resident sessions per worker) = {max_chunk_stall:?}; this leaves less than \
+                 co-resident I/O sessions per worker) = {max_chunk_stall:?}; this leaves less than \
                  the required {margin:?} margin under the evaluator's bulk read timeout of \
                  {BULK_READ_TIMEOUT:?}. Lower chunk_timeout_secs/chunk_stall_strikes, or raise \
-                 worker_threads relative to max_concurrent"
+                 worker_threads relative to max_concurrent_io"
             );
         }
 
@@ -518,8 +537,19 @@ impl PoolSection {
 pub(crate) struct GarblingSection {
     #[serde(default = "default_garbling_worker_threads")]
     pub(crate) worker_threads: usize,
-    #[serde(default = "default_garbling_max_concurrent")]
-    pub(crate) max_concurrent: usize,
+    /// Legacy unified concurrency cap kept for backward compatibility with
+    /// existing TOML configs. Applies as a fallback to whichever of
+    /// `max_concurrent_compute` or `max_concurrent_io` is omitted.
+    #[serde(default)]
+    pub(crate) max_concurrent: Option<usize>,
+    /// Maximum concurrent compute sessions (G3/E3) per pass. Defaults to
+    /// `max_concurrent` when set, otherwise 16.
+    #[serde(default)]
+    pub(crate) max_concurrent_compute: Option<usize>,
+    /// Maximum concurrent I/O sessions (G8/E8) per pass. Defaults to
+    /// `max_concurrent` when set, otherwise 8.
+    #[serde(default)]
+    pub(crate) max_concurrent_io: Option<usize>,
     #[serde(default = "default_batch_timeout_ms")]
     pub(crate) batch_timeout_ms: u64,
     #[serde(default = "default_chunk_timeout_secs")]
@@ -530,11 +560,31 @@ pub(crate) struct GarblingSection {
     pub(crate) transfer_outbox_depth: usize,
 }
 
+impl GarblingSection {
+    /// Effective Compute-pass concurrency cap (`max_concurrent_compute`,
+    /// falling back to legacy `max_concurrent`, then the default 16).
+    pub(crate) fn effective_max_concurrent_compute(&self) -> usize {
+        self.max_concurrent_compute
+            .or(self.max_concurrent)
+            .unwrap_or(DEFAULT_GARBLING_MAX_CONCURRENT_COMPUTE)
+    }
+
+    /// Effective I/O-pass concurrency cap (`max_concurrent_io`, falling back
+    /// to legacy `max_concurrent`, then the default 8).
+    pub(crate) fn effective_max_concurrent_io(&self) -> usize {
+        self.max_concurrent_io
+            .or(self.max_concurrent)
+            .unwrap_or(DEFAULT_GARBLING_MAX_CONCURRENT_IO)
+    }
+}
+
 impl Default for GarblingSection {
     fn default() -> Self {
         Self {
             worker_threads: default_garbling_worker_threads(),
-            max_concurrent: default_garbling_max_concurrent(),
+            max_concurrent: None,
+            max_concurrent_compute: None,
+            max_concurrent_io: None,
             batch_timeout_ms: default_batch_timeout_ms(),
             chunk_timeout_secs: default_chunk_timeout_secs(),
             chunk_stall_strikes: default_chunk_stall_strikes(),
@@ -674,7 +724,8 @@ const DEFAULT_HEAVY_POOL_THREADS: usize = 2;
 // of the thread count only makes the queue longer.
 const DEFAULT_HEAVY_POOL_CONCURRENCY: usize = 8;
 const DEFAULT_GARBLING_WORKER_THREADS: usize = 4;
-const DEFAULT_GARBLING_MAX_CONCURRENT: usize = 8;
+const DEFAULT_GARBLING_MAX_CONCURRENT_COMPUTE: usize = 16;
+const DEFAULT_GARBLING_MAX_CONCURRENT_IO: usize = 8;
 const DEFAULT_BATCH_TIMEOUT_MS: u64 = 20_000;
 const DEFAULT_CHUNK_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_SUBMISSION_QUEUE_SIZE: usize = 256;
@@ -682,6 +733,15 @@ const DEFAULT_COMPLETION_QUEUE_SIZE: usize = 256;
 const DEFAULT_COMMAND_QUEUE_SIZE: usize = 256;
 const DEFAULT_S3_REQUEST_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Required margin between the coordinator's per-worker finish wait and a
+/// transfer session's outbox drain timeout, leaving room for drain
+/// cancellation and stream reset.
+const COORDINATOR_FINISH_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+const _: () = assert!(
+    COORDINATOR_FINISH_TIMEOUT.as_nanos()
+        >= DRAIN_FINISH_TIMEOUT.as_nanos() + COORDINATOR_FINISH_TIMEOUT_MARGIN.as_nanos(),
+    "COORDINATOR_FINISH_TIMEOUT must exceed DRAIN_FINISH_TIMEOUT by at least 30 seconds"
+);
 pub(crate) const MIB: usize = 1024 * 1024;
 const DEFAULT_S3_PART_BUFFER_SIZE_MIB: usize = mosaic_storage_s3::DEFAULT_PART_BUFFER_SIZE / MIB;
 const MIN_S3_PART_BUFFER_SIZE_MIB: usize = mosaic_storage_s3::MIN_PART_SIZE / MIB;
@@ -718,10 +778,6 @@ const fn default_ack_timeout_secs() -> u64 {
 
 const fn default_garbling_worker_threads() -> usize {
     DEFAULT_GARBLING_WORKER_THREADS
-}
-
-const fn default_garbling_max_concurrent() -> usize {
-    DEFAULT_GARBLING_MAX_CONCURRENT
 }
 
 const fn default_batch_timeout_ms() -> u64 {
@@ -1212,6 +1268,64 @@ session_token = "token"
                 .to_string()
                 .contains("table_store.session_token requires table_store.access_key_id"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn garbling_concurrency_defaults_and_validates_with_16_compute_8_io() {
+        let path = std::env::current_exe().expect("current executable path");
+        let config: MosaicConfig =
+            toml::from_str(&sample_config_toml(&path)).expect("config should parse");
+        let scheduler = config.build_job_scheduler_config();
+
+        assert_eq!(scheduler.garbling.max_concurrent_compute, 16);
+        assert_eq!(scheduler.garbling.max_concurrent_io, 8);
+        config
+            .validate()
+            .expect("default 16 compute / 8 io must pass BULK_READ_TIMEOUT validation");
+    }
+
+    #[test]
+    fn garbling_concurrency_supports_split_overrides_and_legacy_fallback() {
+        let path = std::env::current_exe().expect("current executable path");
+
+        // Explicit split fields with high compute concurrency still pass BULK_READ_TIMEOUT.
+        let split_toml = sample_config_toml(&path).replace(
+            "[job_scheduler]\n",
+            "[job_scheduler]\n\n[job_scheduler.garbling]\n\
+             max_concurrent_compute = 32\nmax_concurrent_io = 8\n",
+        );
+        let split: MosaicConfig = toml::from_str(&split_toml).expect("split config should parse");
+        let scheduler = split.build_job_scheduler_config();
+        assert_eq!(scheduler.garbling.max_concurrent_compute, 32);
+        assert_eq!(scheduler.garbling.max_concurrent_io, 8);
+        split
+            .validate()
+            .expect("high compute concurrency must validate");
+
+        // Legacy `max_concurrent` maps to both compute and io when split fields are omitted.
+        let legacy_toml = sample_config_toml(&path).replace(
+            "[job_scheduler]\n",
+            "[job_scheduler]\n\n[job_scheduler.garbling]\nmax_concurrent = 4\n",
+        );
+        let legacy: MosaicConfig =
+            toml::from_str(&legacy_toml).expect("legacy config should parse");
+        let scheduler = legacy.build_job_scheduler_config();
+        assert_eq!(scheduler.garbling.max_concurrent_compute, 4);
+        assert_eq!(scheduler.garbling.max_concurrent_io, 4);
+        legacy.validate().expect("legacy config must validate");
+
+        // Oversized `max_concurrent_io` still trips the BULK_READ_TIMEOUT guard.
+        let bad_io_toml = sample_config_toml(&path).replace(
+            "[job_scheduler]\n",
+            "[job_scheduler]\n\n[job_scheduler.garbling]\n\
+             max_concurrent_compute = 16\nmax_concurrent_io = 16\n",
+        );
+        let bad_io: MosaicConfig = toml::from_str(&bad_io_toml).expect("config should parse");
+        let err = bad_io.validate().expect_err("oversized io cap must fail");
+        assert!(
+            err.to_string().contains("max_concurrent_io"),
+            "unexpected error: {err}"
         );
     }
 }

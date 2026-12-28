@@ -107,8 +107,7 @@ Light actions are I/O-bound (outbound protocol sends via net-client, inbound bul
 Defined in `job-api`, implemented in `job-executors`:
 
 ```rust
-pub trait ExecuteGarb
-lerJob: Send + Sync + 'static {
+pub trait ExecuteGarblerJob: Send + Sync + 'static {
     type Session: CircuitSession + Send;
 
     // Pool actions — return HandlerOutcome directly
@@ -287,7 +286,7 @@ The coordinator solves the **shared reader problem**: garbling reads a ~130 GB c
 │    Collect evicted jobs → retry list                              │
 │                                                                    │
 │  5. Send FinishPass → workers call session.finish()               │
-│  6. Workers send completions directly to SM                       │
+│  6. Coordinator collects FinishReports and forwards completions   │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -319,9 +318,9 @@ This naturally balances load — no worker gets more than `ceil(total / workers)
 | Stored ciphertext ends early during evaluation `process_chunk` | Session skips the remaining chunks; `finish` delivers `TableIntegrityFailure` |
 | Session timeout during `process_chunk` | Session evicted, job moved to retry list |
 | `session.finish()` returns `Retry` | Job moved to retry list |
-| Circuit reader fails to open | All jobs moved to retry list |
-| Circuit reader errors mid-pass | Remaining jobs moved to retry list |
-| Worker thread dies | Sessions on that worker are lost (logged as error) |
+| Circuit reader fails to open | Active sessions aborted cleanly, all jobs moved to retry list |
+| Circuit reader errors mid-pass | Active sessions aborted cleanly, remaining jobs moved to retry list |
+| Worker thread dies or stalls | Coordinator requeues all jobs tracked for that worker onto the retry list |
 
 ### Worker Protocol
 
@@ -330,32 +329,49 @@ Communication between main thread and workers uses bounded kanal channels:
 ```rust
 // Main → Worker
 enum WorkerCommand {
-    AssignSessions(Vec<ActiveSession>),  // before pass
-    ProcessChunk(Arc<OwnedChunk>),       // per chunk
-    FinishPass,                           // after all chunks
-    Shutdown,                             // coordinator shutting down
+    AssignSessions { pass: u64, sessions: Vec<ActiveSession> }, // before pass
+    ProcessChunk(Arc<OwnedChunk>),                              // per chunk
+    AbortPass,                                                  // on circuit read failure
+    FinishPass,                                                 // after clean EOF
+    Shutdown,                                                   // coordinator shutting down
 }
 
 // Worker → Main
-enum WorkerReport {
-    ChunkDone(ChunkReport),   // evicted jobs + remaining count
-    FinishDone(FinishReport), // retry jobs from finish()
+struct WorkerReport {
+    pass: u64,                       // pass sequence number from AssignSessions
+    kind: WorkerReportKind,
+}
+
+enum WorkerReportKind {
+    ChunkDone(ChunkReport),          // evicted jobs + remaining jobs + peer busy times
+    PassAborted(Vec<PendingCircuitJob>), // aborted jobs ready for retry
+    FinishDone(FinishReport),        // completions + retry jobs from finish()
 }
 ```
 
-Workers send completions directly to the SM via a cloned `completion_tx` channel — completions don't route through the main thread.
+Every `WorkerReport` carries the `pass` sequence number from `AssignSessions`. The coordinator discards any report whose `pass` does not match the active pass (logging a warning and continuing to wait within the remaining deadline), preventing a late report from a timed-out pass from desynchronizing a subsequent pass. On `FinishDone`, the coordinator forwards `FinishReport::completions` to the SM via `completion_tx` and requeues `FinishReport::retry_jobs`.
 
 ### Configuration
 
 ```rust
 pub struct GarblingConfig {
-    pub worker_threads: usize,      // default: 4
-    pub max_concurrent: usize,      // default: 8 (caps memory at ~8 GB)
+    pub worker_threads: usize,          // default: 4 (clamped >= 1)
+    pub max_concurrent_compute: usize,  // default: 16 (G3/E3 compute passes, clamped >= 1)
+    pub max_concurrent_io: usize,       // default: 8 (G8 transfer and E8 evaluation passes, clamped >= 1)
     pub circuit_path: PathBuf,
-    pub batch_timeout: Duration,    // default: 500ms (wait for more jobs)
-    pub chunk_timeout: Duration,    // default: 30s (per-session eviction)
+    pub batch_timeout: Duration,        // default: 20s (wait for more jobs)
+    pub chunk_timeout: Duration,        // default: 30s (per-session eviction)
+    pub chunk_stall_strikes: u32,       // default: 3 (consecutive timeouts before eviction, clamped >= 1)
 }
 ```
+
+Passes are class-homogeneous across three scheduling classes:
+
+- **Compute** (`G3`/`E3`): pure CPU commitment generation/verification, capped by `max_concurrent_compute`, eligible for lockstep SIMD batching.
+- **Evaluation** (`E8`): Critical withdrawal-dispute evaluation reading stored ciphertexts, capped by `max_concurrent_io`, decoupled from `Transfer` so slow WAN peers never head-of-line block dispute resolution.
+- **Transfer** (`G8`): Normal WAN table streaming to peers, capped by `max_concurrent_io`.
+
+Per-chunk stall timeout scaling (`max_chunk_stall_duration`) couples only to `max_concurrent_io`, not `max_concurrent_compute`, because compute passes perform no network or table-store I/O during chunks.
 
 ## Pool Worker Retry
 
@@ -396,7 +412,7 @@ The async submission channel prevents the garbling coordinator from blocking the
 
 | Resource | Protection |
 |----------|------------|
-| Memory | `max_concurrent` caps sessions (~1 GB each); bounded queues; chunk-at-a-time processing |
+| Memory | `max_concurrent_compute` / `max_concurrent_io` cap sessions per pass; bounded queues; chunk-at-a-time processing |
 | CPU | Concurrency limits per worker; separate pools prevent interference |
 | Disk I/O | Single sequential circuit reader per pass; shared via Arc |
 | Network | Async I/O yields during waits; per-session timeout evicts slow streams |
@@ -408,7 +424,7 @@ The async submission channel prevents the garbling coordinator from blocking the
 pub struct JobSchedulerConfig {
     pub light: PoolConfig,            // default: 1 thread, 32 concurrency, FIFO
     pub heavy: PoolConfig,            // default: 2 threads, 8 concurrency, priority
-    pub garbling: GarblingConfig,     // default: 4 workers, 8 max sessions
+    pub garbling: GarblingConfig,     // default: 4 workers, 16 compute / 8 I/O max sessions
     pub submission_queue_size: usize, // default: 256
     pub completion_queue_size: usize, // default: 256
 }

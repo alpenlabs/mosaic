@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use ckt_fmtv5_types::v5::c::ReaderV5c;
 use futures::{
     FutureExt,
     future::{Either, select},
@@ -645,15 +644,14 @@ pub(crate) async fn setup_transfer_session<SP: StorageProvider, TS: TableStore>(
         .flatten()
         .ok_or(CircuitError::StorageUnavailable)?;
 
-    // Open circuit file for header + outputs only.
-    // The coordinator handles the actual block reading via the shared reader.
-    let reader = ReaderV5c::open(&ctx.circuit_path)
-        .map_err(|e| CircuitError::SetupFailed(format!("circuit open: {e}")))?;
-    let header = *reader.header();
-    let outputs = reader.outputs().to_vec();
+    // Reuse cached circuit metadata + outputs; the coordinator owns the
+    // streaming block reader.
+    let metadata = ctx.circuit_metadata().await?;
+    let outputs = metadata.outputs().to_vec();
 
     // Create garbling session.
-    let mut setup = GarblingSession::begin(seed, input_shares.as_ref(), &output_share, &header);
+    let mut setup =
+        GarblingSession::begin_for_metadata(seed, input_shares.as_ref(), &output_share, &metadata)?;
 
     // Open a bulk transfer stream to the evaluator.
     // The commitment serves as the stream identifier — the evaluator registers
@@ -742,7 +740,7 @@ pub(crate) async fn setup_transfer_session<SP: StorageProvider, TS: TableStore>(
         seed,
         commitment,
         outputs,
-        header.and_gates,
+        metadata.and_gates(),
         ctx.transfer_outbox_depth,
     ))
 }

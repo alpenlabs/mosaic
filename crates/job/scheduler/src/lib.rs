@@ -36,7 +36,7 @@ pub(crate) enum SchedulerFault {
 }
 
 // Re-export the API crate for convenience.
-pub use garbling::GarblingConfig;
+pub use garbling::{COORDINATOR_FINISH_TIMEOUT, GarblingConfig};
 pub use mosaic_job_api;
 pub use pool::PoolConfig;
 pub use scheduler::{JobScheduler, JobSchedulerConfig, JobSchedulerController};

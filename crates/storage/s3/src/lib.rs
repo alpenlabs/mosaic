@@ -38,13 +38,16 @@ use object_store::{ObjectStore, ObjectStoreExt};
 /// stores reject any non-final part smaller than this.
 pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 
-/// Default buffer size for ciphertext parts.
+/// Default buffer size for ciphertext parts (32 MiB).
+///
+/// S3 caps multipart uploads at 10,000 parts; 32 MiB parts support tables up
+/// to 312.5 GiB (~335 GB), keeping a 104.64 GB table well below the limit.
 ///
 /// A full part uploads in the background while the next buffers (one part
 /// in flight). Single-stream S3 throughput scales with part size, so
-/// deployments can raise this via [`S3TableStore::with_part_buffer_size`]
+/// deployments can override this via [`S3TableStore::with_part_buffer_size`]
 /// at the cost of ~2x the part size in memory per active upload.
-pub const DEFAULT_PART_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+pub const DEFAULT_PART_BUFFER_SIZE: usize = 32 * 1024 * 1024;
 
 /// Bounded channel capacity for streaming data between monoio and tokio.
 /// Controls backpressure: the producer blocks when this many chunks are
@@ -533,6 +536,23 @@ mod tests {
     #[should_panic(expected = "part_buffer_size must be non-zero")]
     fn zero_part_buffer_size_is_rejected() {
         let _ = S3TableStore::new(Arc::new(InMemory::new()), "tables").with_part_buffer_size(0);
+    }
+
+    #[test]
+    fn default_part_buffer_size_fits_large_tables_under_s3_part_limit() {
+        const S3_MAX_PARTS: u64 = 10_000;
+        const TABLE_BYTES: u64 = 104_640_000_000;
+
+        const {
+            assert!(DEFAULT_PART_BUFFER_SIZE >= 32 * 1024 * 1024);
+            assert!(DEFAULT_PART_BUFFER_SIZE >= MIN_PART_SIZE);
+        }
+
+        let parts = TABLE_BYTES.div_ceil(DEFAULT_PART_BUFFER_SIZE as u64);
+        assert!(
+            parts < S3_MAX_PARTS,
+            "default part size {DEFAULT_PART_BUFFER_SIZE} yields {parts} parts for {TABLE_BYTES} bytes (limit {S3_MAX_PARTS})"
+        );
     }
 
     /// Counts `put_part` calls so tests can assert part-splitting behavior,
